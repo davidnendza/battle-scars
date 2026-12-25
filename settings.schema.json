@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "settings": [
+    {"id": "damage", "section": "scars", "key": "damage", "type": "int", "min": 1, "max": 50, "default": 25, "restart": true,
+     "description": "How much damage makes a block disappear. The game counts damage from 0 to 50 for each part, and most gun hits add 1. Lower = holes sooner. 1 to 50, default 25."},
+    {"id": "dent", "section": "scars", "key": "dent", "type": "int", "min": 0, "max": 100, "default": 100, "restart": true,
+     "description": "How far damaged blocks dent before they disappear, in percent. 0 = no dents, 100 = up to 10 cm in each direction. Default 100."}
+  ]
+}
