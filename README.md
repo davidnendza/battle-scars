@@ -1,11 +1,11 @@
 # Battle Scars
 
+![Banner (an illustration, not a screenshot): the name Battle Scars on a ship's side, bent and shot full of holes](marketing/battle_scars_banner_small.jpg)
+
 Vehicle blocks dent as they take damage. When a block has taken enough, it disappears and you can look through the hole
 at whatever is behind it. Weld the block and it comes back.
 
 An SWML mod (Stormworks Mod Loader) for Stormworks.
-
-<img src="marketing/battle_scars_poster_small.jpg" width="480" alt="Poster (an illustration, not a screenshot): the name Battle Scars painted on a ship's side, bent by a ramming bow and shot full of holes">
 
 ## Install
 
@@ -28,6 +28,8 @@ the SWML window click **Add Mods...** and pick the zip, then start the game thro
 - The game saves the damage itself, so the dents and holes are there again when you load. The mod remembers the shape of a collision for each save, in its own `data` folder. It never changes your saves. You see holes instead of the bent shape if
   you copy a save to another PC, edit its `scene.xml` by hand, or go back to an old backup from outside the game's `saves` folder.
 - In someone else's game the shape is kept until you leave.
+
+<img src="marketing/battle_scars_poster_small.jpg" width="480" alt="Poster (an illustration, not a screenshot): the name Battle Scars painted on a ship's side, bent by a ramming bow and shot full of holes">
 
 ## Multiplayer
 
