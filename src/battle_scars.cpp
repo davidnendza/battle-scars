@@ -1,12 +1,15 @@
 // Battle Scars: damaged blocks of a vehicle dent, and destroyed ones are no longer drawn. Look only.
 //
-// Game build 0x6b21ad68 = v1.15.33 (2026-12-16) only; every address is an RVA in stormworks64.exe. How it works: holes.h.
-// - 0x504250(body, ctx, .., float pos[3], float D, float radius, ..) adds a hit's damage. Welding (0x505420), parts that report a
-//   change (0x505bd0) and a loaded or reset vehicle (0x507ec0) make the overlay of the chunks they touch again (0x507aa0).
+// This file hooks the game (one build only, see engine.h). The rest, each on top of the one before it:
+//   engine.h  the game's memory            holes.h   chunk meshes without destroyed parts    press.h  one body dents another
+//   parts.h   which parts bend, are gone   save.h    bends in a file for each save           ram.h    contacts and gunfire
+//   dents.h   where corners move to        tracks.h  vehicles that come and go
+//
+// - kDamage(body, ctx, .., float pos[3], float strength, float radius, ..) adds a hit's damage. Welding (0x505420), parts that report a
+//   change (0x505bd0) and a loaded or reset vehicle (0x507ec0) make the overlay of the chunks they touch again (kOverlay).
 //   Both only mark chunks here.
-// - 0x8c36d0(app, .., .., ctx, ..) handles one tick's events on the host and on clients: client hits, and the end of a vehicle's
-//   load. The marked chunks are made again right after it, with the same ctx its own mesh uploads use.
-// - 0x64d850 starts a world and 0x6577b0 saves it: keep.h.
+// - kStep(app, .., .., ctx, ..) handles one tick's events: client hits, and the end of a vehicle's load. The marked chunks are made again
+//   right after it, with the same ctx its own mesh uploads use.
 #include "ram.h"
 #include "game.h"
 #include "hooks.h"
@@ -21,6 +24,7 @@
 #include <utility>
 
 namespace {
+using namespace holes;
 constexpr uint32_t kBuildId = 0x6b21ad68;
 
 // Not the first bytes of a function: another mod may have hooked it.
@@ -29,156 +33,157 @@ const Check kChecks[] = {
 #include "checks.inc"
 };
 
-using namespace holes;
-using DamageFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, const float*, uintptr_t, uintptr_t, uintptr_t,
-                                        uintptr_t, uintptr_t, uintptr_t);
-DamageFn g_damage = nullptr;
-using StepFn = uintptr_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-StepFn g_step = nullptr;
-using Fn8 = uintptr_t(__fastcall*)(uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t, uintptr_t);
-Fn8 g_world_start = nullptr, g_save = nullptr;
-constexpr uintptr_t kWorldStart = 0x64d850, kSave = 0x6577b0, kIsHost = 0xdc35af;
-std::atomic<int> g_lines{0};
-
+bool g_on = false;
 void fault(const char* where, unsigned long code) {
     g_on = false;
     swlog("fault %08lx in %s: no new holes until the game restarts", code, where);
     mod_status("Off: a game memory access faulted (see battle_scars.log)");
 }
-double ms_since(LARGE_INTEGER a) {
-    LARGE_INTEGER z, f;
-    QueryPerformanceCounter(&z), QueryPerformanceFrequency(&f);
-    return double(z.QuadPart - a.QuadPart) * 1000 / double(f.QuadPart);
+// Everything we do in the game's threads goes through here: a bad pointer turns the mod off and doesn't take the game down.
+template <class F> void guarded(const char* where, F f) {
+    if (!g_on) return;
+    __try { f(); } __except (EXCEPTION_EXECUTE_HANDLER) { fault(where, GetExceptionCode()); }
 }
-// About 2 ms a tick on average. One thick chunk can take 20 ms and can't be split, so the next ticks pay for it.
+
+class Stopwatch {
+public:
+    Stopwatch() { QueryPerformanceCounter(&start_); }
+    double ms() const {
+        LARGE_INTEGER now, frequency;
+        QueryPerformanceCounter(&now), QueryPerformanceFrequency(&frequency);
+        return double(now.QuadPart - start_.QuadPart) * 1000 / double(frequency.QuadPart);
+    }
+private:
+    LARGE_INTEGER start_;
+};
+const Stopwatch g_clock; // since the mod was loaded
+
+// The log lines of one step. Game thread only.
+void log_ram(const Ram& r, const Pressed& p, double ms) {
+    static int lines = 0;
+    if (p.again || lines++ >= 1000) return;
+    swlog("collision: body %llx with %llx, strength %.0f, radius %.1f m, %.1f m/s, dent %.2f m, %d corners moved, %.2f ms",
+          static_cast<unsigned long long>(r.body), static_cast<unsigned long long>(p.other), r.power, r.radius, p.speed, p.depth, p.corners, ms);
+}
+void log_counts() {
+    static double logged = 0;
+    if (g_restored) swlog("%d vehicle parts got their bends back", std::exchange(g_restored, 0));
+    if (!g_hits || g_clock.ms() - logged <= 1000) return;
+    swlog("gunfire or fragments: %d hits on bent vehicles, %d bent parts broken", g_hits, g_broke);
+    logged = g_clock.ms(), g_hits = g_broke = 0;
+}
+void log_redraw(int chunks, double ms) {
+    static int lines = 0;
+    static double worst = 0;
+    const bool slowest = ms > worst;
+    if (slowest) worst = ms;
+    if (lines++ < 500 || slowest) swlog("%d chunk(s) drawn again, %.2f ms%s", chunks, ms, slowest ? " (slowest so far)" : "");
+}
+// About 2 ms a tick on average: one thick chunk can take 20 ms and can't be split, so the next ticks pay
+// for it. Game thread only.
 constexpr double kBudget = 2;
 void after_step(uintptr_t app, uintptr_t ctx) {
-    static double debt = 0, worst = 0;
-    LARGE_INTEGER t;
-    QueryPerformanceCounter(&t);
-    static const LARGE_INTEGER start = t;
-    rams(app, ms_since(start) / 1000, [&] { return ms_since(t) < kBudget; }, [&](const Ram& r, uintptr_t other, const Pressed& p) {
-        static int lines = 0;
-        if (!p.again && lines++ < 1000)
-            swlog("collision: body %llx with %llx, strength %.0f, radius %.1f m, %.1f m/s, dent %.2f m, %d corners moved, %.2f ms", static_cast<unsigned long long>(r.body),
-                  static_cast<unsigned long long>(other), r.power, r.radius, p.speed, p.depth, p.corners, ms_since(t));
-    });
-    if (g_restored) swlog("%d vehicle parts got their bends back", std::exchange(g_restored, 0));
-    static double logged = 0;
-    if (g_hits && ms_since(start) - logged > 1000) {
-        swlog("gunfire or fragments: %d hits on bent vehicles, %d bent parts broken", g_hits, g_broke);
-        logged = ms_since(start), g_hits = g_broke = 0;
-    }
-    // Long collisions must not stop the redraws: the debt has a limit, and every 8th tick is for them.
+    static double debt = 0;
     static int waited = 0;
-    debt = std::min(debt + ms_since(t), 20.0);
+    const Stopwatch bending;
+    rams(app, g_clock.ms() / 1000, [&] { return bending.ms() < kBudget; },
+         [&](const Ram& r, const Pressed& p) { log_ram(r, p, bending.ms()); });
+    log_counts();
+    // Long collisions must not stop the redraws: the debt has a limit, and every 8th tick is for them.
+    debt = std::min(debt + bending.ms(), 20.0);
     if (debt >= kBudget && ++waited < 8) {
         debt -= kBudget;
         return;
     }
     waited = 0;
-    QueryPerformanceCounter(&t);
-    const int chunks = step(app, ctx, [&] { return ms_since(t) < kBudget; });
-    const double ms = ms_since(t);
+    const Stopwatch drawing;
+    const int chunks = step(app, ctx, [&] { return drawing.ms() < kBudget; });
+    const double ms = drawing.ms();
     debt = std::max(0.0, debt + ms - kBudget);
-    if (!chunks) return;
-    const bool slowest = ms > worst;
-    if (slowest) worst = ms;
-    if (g_lines++ < 500 || slowest) swlog("%d chunk(s) drawn again, %.2f ms%s", chunks, ms, slowest ? " (slowest so far)" : "");
+    if (chunks) log_redraw(chunks, ms);
 }
 
-uintptr_t __fastcall query_detour(uintptr_t tree, Ring* out, const Int3* lo, const Int3* hi) {
-    const uintptr_t r = g_query(tree, out, lo, hi);
-    __try { after_query(out); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a part list", GetExceptionCode()); }
-    return r;
-}
-uintptr_t __fastcall covered_detour(uintptr_t a, uintptr_t surface, uintptr_t part, uintptr_t neighbour) {
-    __try {
-        if (uncovers(neighbour)) return 0;
-    } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a face", GetExceptionCode()); }
-    return g_covered(a, surface, part, neighbour);
-}
-uintptr_t __fastcall build_detour(uintptr_t body, const Int3* box, uintptr_t out, uintptr_t flag) {
-    __try { before_build(body, box, (flag & 0xff) != 0); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a mesh", GetExceptionCode()); }
-    const uintptr_t r = g_build(body, box, out, flag);
-    __try { after_build(out); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a dent", GetExceptionCode()); }
-    return r;
-}
-uintptr_t __fastcall overlay_build_detour(uintptr_t body, const Int3* box, uintptr_t out) {
-    __try { before_overlay_build(body); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a scorch mark", GetExceptionCode()); }
-    const uintptr_t r = g_overlay_build(body, box, out);
-    __try { after_overlay_build(body, box, out); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a scorch mark", GetExceptionCode()); }
-    return r;
-}
-uintptr_t __fastcall overlay_detour(uintptr_t body, uintptr_t ctx, const Int3* min) {
-    const Int3 m = *min;
-    const uintptr_t r = g_overlay(body, ctx, min);
-    if (g_on) {
-        __try { mark_chunk(body, m); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a repair", GetExceptionCode()); }
-    }
-    return r;
-}
-uintptr_t __fastcall damage_detour(uintptr_t body, uintptr_t ctx, uintptr_t c, uintptr_t d, const float* pos, uintptr_t amount, uintptr_t radius,
-                                   uintptr_t h, uintptr_t i, uintptr_t j, uintptr_t k) {
-    const float at[3] = {pos[0], pos[1], pos[2]};
-    float r, power;
-    std::memcpy(&r, &radius, sizeof r), std::memcpy(&power, &amount, sizeof power);
-    if (g_on) {
-        __try { before_hit(body, pos, power, r); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a collision", GetExceptionCode()); }
-    }
-    const uintptr_t ret = g_damage(body, ctx, c, d, pos, amount, radius, h, i, j, k);
-    if (g_on) {
-        __try { mark_hit(body, at, r); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a hit", GetExceptionCode()); }
-    }
-    return ret;
-}
-
-uintptr_t __fastcall step_detour(uintptr_t app, uintptr_t b, uintptr_t c, uintptr_t ctx, uintptr_t e, uintptr_t f) {
-    const uintptr_t r = g_step(app, b, c, ctx, e, f);
-    if (g_on) {
-        __try { after_step(app, ctx); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a redraw", GetExceptionCode()); }
-    }
-    return r;
-}
-
+// Worlds that start and are saved.
 std::wstring game_file(const wchar_t* name) { // only to read
     wchar_t p[MAX_PATH] = {};
     const DWORD n = GetEnvironmentVariableW(L"APPDATA", p, MAX_PATH);
     return n && n < MAX_PATH ? std::wstring(p) + L"\\Stormworks\\" + name : std::wstring();
 }
+std::wstring scene_file() { return game_file(L"working\\scene.xml"); }
 std::wstring data_dir() { return std::wstring(mod_dir()) + L"\\data\\"; }
 void world_starts(bool from_save) {
-    const bool ours = from_save && rd<uint8_t>(g_base + kIsHost);
-    const int n = load_kept(data_dir(), ours ? game_file(L"working\\scene.xml") : L"");
+    const bool ours = from_save && is_host();
+    const int n = load_kept(data_dir(), ours ? scene_file() : L"");
     if (n < 0) swlog("the bends of this save are damaged: none loaded");
     else if (ours) swlog("%d bent vehicle parts in this save", n);
 }
-void saved(const std::map<Key, Bends>& bends) {
-    const int n = save_kept(bends, data_dir(), game_file(L"working\\scene.xml"), game_file(L"saves\\"));
+void saved(const Kept& bends) {
+    const int n = save_kept(bends, data_dir(), scene_file(), game_file(L"saves\\"));
     if (n < 0) swlog("couldn't keep the bends for this save");
     else if (n) swlog("kept the bends of %d vehicle parts for this save", n);
 }
-uintptr_t __fastcall world_start_detour(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f, uintptr_t g, uintptr_t h) {
-    const uintptr_t r = g_world_start(a, b, c, d, e, f, g, h);
-    if (g_on) {
-        __try { world_starts((r & 0xff) != 0); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a world start", GetExceptionCode()); }
-    }
+
+// The hooks.
+using Arg = uintptr_t;
+using DamageFn = Arg(__fastcall*)(Arg body, Arg ctx, Arg, Arg, const float* pos, Arg strength, Arg radius, Arg, Arg, Arg, Arg);
+using StepFn = Arg(__fastcall*)(Arg app, Arg, Arg, Arg ctx, Arg, Arg);
+using WorldFn = Arg(__fastcall*)(Arg, Arg, Arg, Arg, Arg, Arg, Arg, Arg);
+DamageFn g_damage = nullptr;
+StepFn g_step = nullptr;
+WorldFn g_world_start = nullptr, g_save = nullptr;
+
+Arg __fastcall query_detour(Arg tree, Ring* out, const Int3* lo, const Int3* hi) {
+    const Arg r = g_query(tree, out, lo, hi);
+    guarded("a part list", [&] { after_query(out); });
     return r;
 }
-void take_bends(std::map<Key, Bends>& to) { to = all_bends(); }
-void before_save(std::map<Key, Bends>& bends) {
-    __try {
-        if (rd<uint8_t>(g_base + kIsHost)) take_bends(bends);
-    } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a save", GetExceptionCode()); }
+Arg __fastcall covered_detour(Arg a, Arg surface, Arg part, Arg neighbour) {
+    bool open = false;
+    guarded("a face", [&] { open = uncovers(neighbour); });
+    return open ? 0 : g_covered(a, surface, part, neighbour);
 }
-void after_save(const std::map<Key, Bends>& bends) {
-    __try { saved(bends); } __except (EXCEPTION_EXECUTE_HANDLER) { fault("a save", GetExceptionCode()); }
+Arg __fastcall build_detour(Arg body, const Int3* box, Arg out, Arg flag) {
+    guarded("a mesh", [&] { before_build(body, box, (flag & 0xff) != 0); });
+    const Arg r = g_build(body, box, out, flag);
+    guarded("a dent", [&] { after_build(out); });
+    return r;
 }
-uintptr_t __fastcall save_detour(uintptr_t a, uintptr_t b, uintptr_t c, uintptr_t d, uintptr_t e, uintptr_t f, uintptr_t g, uintptr_t h) {
-    std::map<Key, Bends> bends; // as they are when the game writes the damage
-    if (g_on) before_save(bends);
-    const uintptr_t r = g_save(a, b, c, d, e, f, g, h);
-    if (g_on && !bends.empty()) after_save(bends);
+Arg __fastcall overlay_build_detour(Arg body, const Int3* box, Arg out) {
+    guarded("a scorch mark", [&] { before_overlay_build(body); });
+    const Arg r = g_overlay_build(body, box, out);
+    guarded("a scorch mark", [&] { after_overlay_build(body, box, out); });
+    return r;
+}
+Arg __fastcall overlay_detour(Arg body, Arg ctx, const Int3* min) {
+    const Int3 chunk = *min; // the game may write to it
+    const Arg r = g_overlay(body, ctx, min);
+    guarded("a repair", [&] { mark_chunk(body, chunk); });
+    return r;
+}
+Arg __fastcall damage_detour(Arg body, Arg ctx, Arg c, Arg d, const float* pos, Arg strength, Arg radius, Arg h, Arg i, Arg j, Arg k) {
+    const float at[3] = {pos[0], pos[1], pos[2]}; // it can be gone after the call
+    float metres, power;
+    std::memcpy(&metres, &radius, sizeof metres), std::memcpy(&power, &strength, sizeof power);
+    guarded("a collision", [&] { before_hit(body, pos, power, metres); });
+    const Arg r = g_damage(body, ctx, c, d, pos, strength, radius, h, i, j, k);
+    guarded("a hit", [&] { mark_hit(body, at, metres); });
+    return r;
+}
+Arg __fastcall step_detour(Arg app, Arg b, Arg c, Arg ctx, Arg e, Arg f) {
+    const Arg r = g_step(app, b, c, ctx, e, f);
+    guarded("a redraw", [&] { after_step(app, ctx); });
+    return r;
+}
+Arg __fastcall world_start_detour(Arg a, Arg b, Arg c, Arg d, Arg e, Arg f, Arg g, Arg h) {
+    const Arg r = g_world_start(a, b, c, d, e, f, g, h);
+    guarded("a world start", [&] { world_starts((r & 0xff) != 0); });
+    return r;
+}
+Arg __fastcall save_detour(Arg a, Arg b, Arg c, Arg d, Arg e, Arg f, Arg g, Arg h) {
+    Kept bends; // as they are when the game writes the damage
+    guarded("a save", [&] { if (is_host()) bends = all_bends(); });
+    const Arg r = g_save(a, b, c, d, e, f, g, h);
+    if (!bends.empty()) guarded("a save", [&] { saved(bends); });
     return r;
 }
 
@@ -189,19 +194,26 @@ bool g_ready = false;
 bool install() {
     if (!g_ready) return true;
     // The ones that start a rebuild come last: nothing is hidden or made again until all are in and g_on is set.
-    if (hook(kQuery, &query_detour, g_query) && hook(kCovered, &covered_detour, g_covered) && hook(kBuild, &build_detour, g_build) &&
-        hook(kOverlayBuild, &overlay_build_detour, g_overlay_build) && hook(kStep, &step_detour, g_step) &&
-        hook(kWorldStart, &world_start_detour, g_world_start) && hook(kSave, &save_detour, g_save) &&
-        hook(kOverlay, &overlay_detour, g_overlay) && hook(kDamage, &damage_detour, g_damage)) {
-        g_on = true;
-        return true;
-    }
+    g_on = hook(kQuery, &query_detour, g_query) && hook(kCovered, &covered_detour, g_covered) && hook(kBuild, &build_detour, g_build) &&
+           hook(kOverlayBuild, &overlay_build_detour, g_overlay_build) && hook(kStep, &step_detour, g_step) &&
+           hook(kWorldStart, &world_start_detour, g_world_start) && hook(kSave, &save_detour, g_save) &&
+           hook(kOverlay, &overlay_detour, g_overlay) && hook(kDamage, &damage_detour, g_damage);
+    if (g_on) return true;
     swlog("a hook failed: off");
     mod_status("Off: couldn't hook the game");
     return false;
 }
 HookRegistrar g_reg{{"battle scars", false, &install}};
 
+int setting(const wchar_t* name, int otherwise) {
+    std::wstring v;
+    return swml2::setting(L"scars", name, v) == SWML_OK && !v.empty() ? _wtoi(v.c_str()) : otherwise;
+}
+void load_settings() {
+    if (const int damage = setting(L"damage", 0); damage > 0) g_limit = uint32_t(std::min(damage, 50));
+    g_dent = float(std::clamp(setting(L"dent", 100), 0, 100)) / 100;
+    g_ram = float(std::clamp(setting(L"ram", 100), 0, 200)) / 100;
+}
 bool setup() {
     if (dedicated_server()) return true;
     if (game_build() != kBuildId) {
@@ -216,13 +228,7 @@ bool setup() {
             mod_status("Off: the game code it needs looks different");
             return false;
         }
-    std::wstring v;
-    if (swml2::setting(L"scars", L"damage", v) == SWML_OK && !v.empty()) {
-        const int n = _wtoi(v.c_str());
-        if (n > 0) g_limit = uint32_t(std::min(n, 50));
-    }
-    if (swml2::setting(L"scars", L"dent", v) == SWML_OK && !v.empty()) g_dent = float(std::clamp(_wtoi(v.c_str()), 0, 100)) / 100;
-    if (swml2::setting(L"scars", L"ram", v) == SWML_OK && !v.empty()) g_ram = float(std::clamp(_wtoi(v.c_str()), 0, 200)) / 100;
+    load_settings();
     g_ready = true;
     swlog("ready: blocks dent up to %.0f %% and disappear at %u damage; collisions press in up to %.2f m", g_dent * 100, g_limit, g_ram);
     return true;

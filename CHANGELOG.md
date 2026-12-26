@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.1.5 (2026-12-26)
+
+- Reorganised the code. Nothing changes in the game.
+
 ## 1.1.4 (2026-12-25)
 
 - When two vehicles collide, each hull takes the shape of what hit it. New setting `ram`: how deep, in cm.
