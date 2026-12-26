@@ -1,5 +1,12 @@
 # Changelog
 
+## 1.1.4 (2026-12-25)
+
+- When two vehicles collide, each hull takes the shape of what hit it. New setting `ram`: how deep, in cm.
+- The shape is still there after you save and load, or come back to a vehicle that was far away.
+- A dock, ladder or the ground bends the hull instead of removing it.
+- Blocks bent by a collision stay until gunfire has done as much damage as it takes for a whole block.
+
 ## 1.0.0 (2026-12-24)
 
 - First public version: damaged blocks dent, and badly damaged ones disappear until you weld them.

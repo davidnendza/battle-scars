@@ -20,12 +20,18 @@ the SWML window click **Add Mods...** and pick the zip, then start the game thro
   disappears whole.
 - Machines, tyres and portholes stay as they are, and blocks don't dent where they touch one.
 - Windows bigger than one block don't dent, they only disappear.
-- The mod saves nothing. The game saves the damage itself, so the dents and holes are there again when you load.
+- When two vehicles collide, each hull takes the shape of what hit it. The ships still bump into each other where the hull used to be.
+- A dock or the ground presses a round dent into the hull.
+- Blocks that a collision bent don't disappear until gunfire has damaged them as much as it takes for a whole block.
+- The game saves the damage itself, so the dents and holes are there again when you load. The mod remembers the shape of a collision for each save, in its own `data` folder. It never changes your saves. You see holes instead of the bent shape if
+  you copy a save to another PC, edit its `scene.xml` by hand, or go back to an old backup from outside the game's `saves` folder.
+- In someone else's game the shape is kept until you leave.
 
 ## Multiplayer
 
 Only you need it. Each player who wants to see the dents and holes installs it, and everyone else sees the normal hull.
-It has been played in multiplayer with only one player having it. Dedicated servers don't need it.
+The dents and holes from damage have been played in multiplayer with only one player having it. Collision dents have only been tried in single
+player so far. Each PC works them out for itself, so they can look a little different for each player. Dedicated servers don't need it.
 
 ## Settings
 
@@ -34,6 +40,7 @@ Change them in the SWML window. Restart the game afterwards.
 - `damage`: how much damage makes a block disappear, 1 to 50, default 25. The game counts damage from 0 to 50 for each
   part, and most gun hits add 1.
 - `dent`: how far blocks dent before that, 0 to 100 percent, default 100 (up to 10 cm in each direction). 0 turns denting off.
+- `ram`: how deep a collision can press the hull in, in cm, 0 to 200, default 100. 0 turns collision dents off.
 
 ## Known limits
 

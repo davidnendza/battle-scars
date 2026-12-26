@@ -60,7 +60,33 @@ inline bool soft(uintptr_t def) {
     const char* name = rd<const char*>(def + 0x298);
     return type == 9 && name && std::strncmp(name, "Window", 6) == 0;
 }
-inline bool gone(uintptr_t c) { return c && rd<uint32_t>(c + 8) >= g_limit && soft(rd<uintptr_t>(c + 0x58)); }
+
+// What collisions left behind (made in ram.h). Kept by keep.h when the vehicle unloads.
+struct Push { float d[3]; uint32_t peak; }; // how far a corner of the voxel grid moved, at which damage
+struct Bends {
+    std::map<Int3, Push> push; // by corner: the one between voxels x-1 and x (y, z the same) is x
+    std::map<Int3, int> bent;  // parts, by their first voxel, that a collision damaged: they bend and don't disappear. And what gunfire did since
+    std::map<Int3, int> pending; // the same, but we don't know yet what they hit: in how many waiting contacts
+    std::pair<uint32_t, uint32_t> key{}; // vehicle number and body, see keep.h; 0 = not known yet
+    uint32_t gone_since = 0; // counts up with every vehicle that goes away; 0 = from the save
+};
+inline std::mutex g_bend_lock; // never held together with g_lock
+inline std::map<uintptr_t, Bends> g_bends;
+inline thread_local std::vector<Int3> t_bent; // sorted, of the body being looked at
+inline void load_bent(uintptr_t body) {
+    t_bent.clear();
+    const std::lock_guard lock(g_bend_lock);
+    const auto i = g_bends.find(body);
+    if (i == g_bends.end()) return;
+    for (const auto& p : i->second.bent) t_bent.push_back(p.first);
+    if (i->second.pending.empty()) return;
+    for (const auto& p : i->second.pending) t_bent.push_back(p.first);
+    std::sort(t_bent.begin(), t_bent.end());
+    t_bent.erase(std::unique(t_bent.begin(), t_bent.end(), [](const Int3& x, const Int3& y) { return !(x < y); }), t_bent.end());
+}
+inline bool bent(uintptr_t c) { return !t_bent.empty() && std::binary_search(t_bent.begin(), t_bent.end(), rd<Int3>(c + 0x18)); }
+// For the body of the last load_bent on this thread.
+inline bool gone(uintptr_t c) { return c && rd<uint32_t>(c + 8) >= g_limit && soft(rd<uintptr_t>(c + 0x58)) && !bent(c); }
 
 inline uintptr_t* item(const Ring& r, uint32_t i) { return reinterpret_cast<uintptr_t*>(r.data) + (r.head + i) % r.cap; }
 
@@ -86,12 +112,16 @@ struct Field {
     uint64_t sig = 0;   // 0 = no damage here
     bool cells = false; // anything here at all
     uint8_t level[kSide * kSide * kSide], solid[kSide * kSide * kSide], counts[kSide * kSide * kSide]; // only filled when sig is not 0
+    bool pushed = false; // a collision moved corners here
+    uint8_t raw[kSide * kSide * kSide]; // damage of soft parts, 0 to 50
+    float push[kSide * kSide * kSide][3]; // only filled when pushed
 
     static int at(int x, int y, int z) { return (z * kSide + y) * kSide + x; }
 
     void load(uintptr_t body, const Int3& min) {
         lo = {min.x - kReach, min.y - kReach, min.z - kReach};
-        sig = 0, cells = false;
+        sig = 0, cells = false, pushed = false;
+        load_bent(body);
         if (min.x < -272 || min.x > 256 || min.y < -272 || min.y > 256 || min.z < -272 || min.z > 256) return;
         const Int3 a{std::max(lo.x, -256), std::max(lo.y, -256), std::max(lo.z, -256)};
         const Int3 b{std::min(lo.x + kSide - 1, 255), std::min(lo.y + kSide - 1, 255), std::min(lo.z + kSide - 1, 255)};
@@ -99,12 +129,32 @@ struct Field {
         g_query(body + 0x350, &r, &a, &b);
         cells = r.cap && r.count;
         bool damaged = false;
+        if (cells && !t_bent.empty()) { // a repaired part is like any other again
+            static thread_local std::vector<Int3> whole;
+            whole.clear();
+            for (uint32_t i = 0; i < r.count; ++i) {
+                const uintptr_t cell = *item(r, i), c = cell ? rd<uintptr_t>(cell) : 0;
+                if (c && !rd<uint32_t>(c + 8) && bent(c)) whole.push_back(rd<Int3>(c + 0x18));
+            }
+            const std::lock_guard lock(g_bend_lock);
+            const auto k = whole.empty() ? g_bends.end() : g_bends.find(body);
+            if (k != g_bends.end()) for (const Int3& p : whole) k->second.bent.erase(p);
+        }
         for (uint32_t i = 0; cells && !damaged && i < r.count; ++i) {
             const uintptr_t cell = *item(r, i), c = cell ? rd<uintptr_t>(cell) : 0;
             damaged = c && rd<uint32_t>(c + 8) && soft(rd<uintptr_t>(c + 0x58));
         }
-        if (damaged) {
+        if (!damaged) {
+            const std::lock_guard lock(g_bend_lock); // all repaired: forget the moved corners, or the next bullet brings them back
+            const auto k = g_bends.find(body);
+            if (k != g_bends.end())
+                std::erase_if(k->second.push, [&](const auto& p) {
+                    const int x = p.first.x - lo.x, y = p.first.y - lo.y, z = p.first.z - lo.z;
+                    return x >= 1 && y >= 1 && z >= 1 && x < kSide && y < kSide && z < kSide;
+                });
+        } else {
             std::memset(level, 0, sizeof level), std::memset(solid, 0, sizeof solid), std::memset(counts, 0, sizeof counts);
+            std::memset(raw, 0, sizeof raw);
             // Only damage that can change this chunk's mesh counts for sig: in it or one voxel around it, and around every part
             // of several voxels that has one in it, because the chunk draws all of such a part.
             const auto around = [&](int x, int y, int z) {
@@ -129,10 +179,12 @@ struct Field {
                 if (!one && in(x) && in(y) && in(z)) big.push_back(c);
                 if (!soft(def)) { solid[k] = kFixed; continue; }
                 const uint32_t damage = std::min(rd<uint32_t>(c + 8), g_limit);
+                raw[k] = uint8_t(std::min(rd<uint32_t>(c + 8), 50u));
+                const bool out = damage >= g_limit && !bent(c);
                 // A long window has no corners along its edges, so it doesn't bend, and the hull stays joined to its frame.
                 const bool stiff = !one && rd<uint32_t>(def + 0x2ac) == 9;
-                level[k] = uint8_t(!damage ? 0 : damage >= g_limit ? 10 : stiff || g_dent <= 0 ? 0 : 1 + damage * 9 / g_limit); // 10 = gone
-                solid[k] = damage >= g_limit ? kEmpty : stiff ? kFixed : kSoft;
+                level[k] = uint8_t(!damage ? 0 : out ? 10 : stiff || g_dent <= 0 ? 0 : std::min(1 + damage * 9 / g_limit, 9u)); // 10 = gone
+                solid[k] = out ? kEmpty : stiff ? kFixed : kSoft;
             }
             std::sort(big.begin(), big.end());
             for (uint32_t i = 0; !big.empty() && i < r.count; ++i) {
@@ -145,13 +197,40 @@ struct Field {
             bool any = false;
             for (int k = 0; k < kSide * kSide * kSide; ++k)
                 if (level[k] && counts[k]) h = (h ^ uint32_t(k << 8 | level[k])) * 1099511628211ull, any = true;
-            if (any) sig = h;
+            load_push(body);
+            for (int k = 0; pushed && k < kSide * kSide * kSide; ++k)
+                if (counts[k])
+                    for (int i = 0; i < 3; ++i)
+                        if (const int mm = int(std::lround(push[k][i] * 1000))) h = (h ^ (uint64_t(k) << 18 | uint64_t(i) << 16 | uint16_t(mm))) * 1099511628211ull, any = true;
+            if (any) sig = h ? h : 1;
         }
         if (r.cap) reinterpret_cast<void(__fastcall*)(uintptr_t)>(g_base + kFree)(r.data);
     }
 
-    // How far the corner between voxels x-1 and x (y, z the same) moves, in metres, at most 0.1 per axis: less than half a
-    // block, so opposite sides never cross. Towards the solid side, plus a crumple that is always the same for that corner.
+    // The corners a collision moved. They go back as the blocks around them are repaired, and what is repaired stays so.
+    void load_push(uintptr_t body) {
+        const std::lock_guard lock(g_bend_lock);
+        const auto b = g_bends.find(body);
+        if (b == g_bends.end()) return;
+        auto& all = b->second.push;
+        for (auto i = all.lower_bound({lo.x + 1, -100000, -100000}); i != all.end() && i->first.x < lo.x + kSide;) {
+            const int x = i->first.x - lo.x, y = i->first.y - lo.y, z = i->first.z - lo.z;
+            if (y < 1 || z < 1 || y >= kSide || z >= kSide) { ++i; continue; }
+            uint32_t now = 0;
+            for (int j = 0; j < 8; ++j) now = std::max<uint32_t>(now, raw[at(x - 1 + (j & 1), y - 1 + (j >> 1 & 1), z - 1 + (j >> 2))]);
+            if (!now) { i = all.erase(i); continue; }
+            Push& p = i->second;
+            if (now < p.peak) for (float& d : p.d) d *= float(now) / float(p.peak);
+            p.peak = now;
+            if (!pushed) std::memset(push, 0, sizeof push), pushed = true;
+            std::memcpy(push[at(x, y, z)], p.d, sizeof p.d);
+            ++i;
+        }
+    }
+
+    // How far the corner between voxels x-1 and x (y, z the same) moves, in metres. By damage alone at most 0.1 per axis: less
+    // than half a block, so opposite sides never cross. Towards the solid side, plus a crumple that is always the same for that
+    // corner. A collision's push comes on top.
     void corner(int x, int y, int z, float out[3]) const {
         out[0] = out[1] = out[2] = 0;
         if (x < 1 || y < 1 || z < 1 || x >= kSide || y >= kSide || z >= kSide) return;
@@ -163,11 +242,13 @@ struct Field {
             if (solid[k] != kSoft) continue;
             ++n, in[0] += (i & 1) * 2 - 1, in[1] += (i >> 1 & 1) * 2 - 1, in[2] += (i >> 2) * 2 - 1;
         }
-        if (!most || !n) return;
+        if (!n) return;
+        if (pushed) std::memcpy(out, push[at(x, y, z)], 12);
+        if (!most) return;
         uint32_t h = uint32_t(x + lo.x) * 73856093u ^ uint32_t(y + lo.y) * 19349663u ^ uint32_t(z + lo.z) * 83492791u;
         for (int i = 0; i < 3; ++i) {
             h = (h ^ h >> 15) * 0x2c1b3c6du, h ^= h >> 12;
-            out[i] = g_dent * float(most) * 0.1f * (0.055f * float(in[i]) / float(n) + 0.045f * (float(h & 0xffff) / 32767.5f - 1));
+            out[i] += g_dent * float(most) * 0.1f * (0.055f * float(in[i]) / float(n) + 0.045f * (float(h & 0xffff) / 32767.5f - 1));
         }
     }
     bool move(float* p) const {
@@ -242,7 +323,7 @@ inline void dent_mesh(const Field& field, const Ring& v, const Ring& index) {
 }
 // A builder's result: ring at +0x10 of 0x90-byte meshes, each with three lists of corners (+0) and three of indices (+0x48).
 inline void dent(const Field& field, uintptr_t out) {
-    if (!field.sig || g_dent <= 0) return;
+    if (!field.sig || (g_dent <= 0 && !field.pushed)) return;
     const Ring meshes = rd<Ring>(out + 0x10);
     for (uint32_t i = 0; meshes.cap && i < meshes.count; ++i) {
         const uintptr_t m = meshes.data + uintptr_t((meshes.head + i) % meshes.cap) * 0x90;
@@ -360,6 +441,9 @@ inline void before_build(uintptr_t body, const Int3* min, bool workbench) {
 inline void after_build(uintptr_t out) {
     if (g_on && !t_workbench) dent(t_field, out);
     t_workbench = false;
+}
+inline void before_overlay_build(uintptr_t body) {
+    if (g_on) load_bent(body);
 }
 inline void after_overlay_build(uintptr_t body, const Int3* min, uintptr_t out) {
     if (!g_on) return;
