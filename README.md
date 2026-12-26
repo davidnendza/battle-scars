@@ -5,6 +5,8 @@ at whatever is behind it. Weld the block and it comes back.
 
 An SWML mod (Stormworks Mod Loader) for Stormworks.
 
+<img src="marketing/battle_scars_poster_small.jpg" width="480" alt="Poster (an illustration, not a screenshot): the name Battle Scars painted on a ship's side, bent by a ramming bow and shot full of holes">
+
 ## Install
 
 In the SWML launcher open the **Community** tab, find Battle Scars and install it, then start the game through SWML.
