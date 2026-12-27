@@ -4,7 +4,7 @@
 //   when kCovered says the neighbour covers it. Nothing else calls these two.
 // - kBuild's flag is 0 for vehicles in the world and 1 in the workbench, which shows every block.
 #pragma once
-#include "dents.h"
+#include "shards.h"
 #include <deque>
 #include <set>
 
@@ -21,6 +21,7 @@ inline OverlayBuildFn g_overlay_build = nullptr;
 // Vehicles load on another thread, so each has its own.
 inline thread_local bool t_workbench = false; // building a mesh for the workbench
 inline thread_local Field t_field;
+inline thread_local Shards t_shards;
 
 struct Chunk {
     uintptr_t body;
@@ -122,7 +123,10 @@ inline void before_build(uintptr_t body, const Int3* min, bool workbench) {
     set_built({body, *min}, t_field.signature());
 }
 inline void after_build(uintptr_t out) {
-    if (!t_workbench) dent(t_field, out);
+    if (!t_workbench) {
+        if (g_shards && t_field.signature()) add_faces(out, t_shards.make(t_field)); // first: they bend along with the hull
+        dent(t_field, out);
+    }
     t_workbench = false;
 }
 inline void before_overlay_build(uintptr_t body) { load_bent(body); }

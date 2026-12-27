@@ -16,9 +16,7 @@ inline bool soft(const Definition& def) {
     const uint32_t type = def.type();
     if (type == 0) return true;
     if (type != 6 && type != 9) return false;
-    if (def.voxels() == 1) return true;
-    const char* name = def.name();
-    return type == 9 && name && std::strncmp(name, "Window", 6) == 0;
+    return def.voxels() == 1 || def.is_window();
 }
 // A long window has no corners along its edges, so it doesn't bend, and the hull stays joined to its frame.
 inline bool stiff(const Definition& def) { return !soft(def) || (def.type() == 9 && def.voxels() > 1); }

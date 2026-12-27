@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.2.0 (2026-12-26)
+
+- Destroyed blocks leave torn, bent strips of their plating in the hole, in the block's own paint. You could never walk through a hole, and now it looks that way. New setting `shards`: turn it off for clean holes.
+
 ## 1.1.5 (2026-12-26)
 
 - Reorganised the code. Nothing changes in the game.

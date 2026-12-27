@@ -8,6 +8,7 @@
 
 namespace holes {
 inline float g_dent = 1; // 0 = no dents from damage, 1 = up to 10 cm
+inline bool g_shards = true; // torn metal in the holes (shards.h)
 
 struct Hash { // FNV-1a
     uint64_t value = 14695981039346656037ull;
@@ -17,6 +18,12 @@ struct Hash { // FNV-1a
 constexpr int kChunk = 16;                      // voxels; the game draws min..min+16, upper edge included
 constexpr int kReach = 5;                       // how far past the chunk we look: a slope of 4 voxels sticks out of it
 constexpr int kSide = kChunk + 1 + 2 * kReach;
+constexpr int kCells = kSide * kSide * kSide;
+// A voxel or corner of that cube, counted from its first one.
+inline int index_of(const Int3& p) { return (p.z * kSide + p.y) * kSide + p.x; }
+inline bool inside(const Int3& p, int lo, int hi) { // hi included
+    return p.x >= lo && p.y >= lo && p.z >= lo && p.x <= hi && p.y <= hi && p.z <= hi;
+}
 
 // The damage in and around one chunk.
 class Field {
@@ -26,6 +33,8 @@ public:
     bool has_parts() const { return !cells_.empty(); }
 
     void clear() { signature_ = 0; }
+    template <class F> void each_part(F f) const { for (const Cell& c : cells_) f(c.part, c.at); } // f(part, voxel from lo())
+    const Int3& lo() const { return lo_; }
     // Also forgets what is bent on this body where it was repaired.
     void load(uintptr_t body, const Int3& min) {
         lo_ = min + -kReach;
@@ -72,7 +81,6 @@ public:
 
 private:
     enum Solid : uint8_t { kEmpty, kSoft, kFixed };
-    static constexpr int kCells = kSide * kSide * kSide;
     static constexpr uint8_t kGone = 10; // a level
     struct Cell { Part part; Int3 at; };
 
@@ -88,13 +96,9 @@ private:
     bool pushed_ = false;    // a collision moved corners here
     V3f push_[kCells];       // only filled when pushed_
 
-    static int index(const Int3& p) { return (p.z * kSide + p.y) * kSide + p.x; }
-    static bool inside(const Int3& p, int lo, int hi) { // hi included
-        return p.x >= lo && p.y >= lo && p.z >= lo && p.x <= hi && p.y <= hi && p.z <= hi;
-    }
     // A corner that has all 8 voxels around it in the field, and one of those.
     static bool is_corner(const Int3& p) { return inside(p, 1, kSide - 1); }
-    static int index_beside(const Int3& corner, int i) { return index(corner + -1 + cube_corner(i)); }
+    static int index_beside(const Int3& corner, int i) { return index_of(corner + -1 + cube_corner(i)); }
 
     void forget_repaired_parts(uintptr_t body) { // a repaired part is like any other again
         if (t_bent.empty()) return;
@@ -116,7 +120,7 @@ private:
     void load_levels() {
         std::memset(damage_, 0, sizeof damage_), std::memset(level_, 0, sizeof level_), std::memset(solid_, kEmpty, sizeof solid_);
         for (const Cell& c : cells_) {
-            const int i = index(c.at);
+            const int i = index_of(c.at);
             const Definition def = c.part.definition();
             if (!soft(def)) { solid_[i] = kFixed; continue; }
             const uint32_t damage = c.part.damage();
@@ -127,17 +131,17 @@ private:
         }
     }
     // Damage counts in the chunk and one voxel around it, and around every part of several voxels that has one in the chunk, because
-    // the chunk draws all of such a part.
+    // the chunk draws all of such a part. Torn metal holds on to the middle of the block before the chunk, which takes one more.
     void load_relevant() {
         std::memset(relevant_, 0, sizeof relevant_);
         const auto mark = [&](const Int3& from, const Int3& to) {
             const Int3 a = highest(from, {0, 0, 0}), b = lowest(to, {kSide - 1, kSide - 1, kSide - 1});
             for (int z = a.z; z <= b.z; ++z)
                 for (int y = a.y; y <= b.y; ++y)
-                    for (int x = a.x; x <= b.x; ++x) relevant_[index({x, y, z})] = true;
+                    for (int x = a.x; x <= b.x; ++x) relevant_[index_of({x, y, z})] = true;
         };
         const Int3 first{kReach, kReach, kReach};
-        mark(first + -1, first + (kChunk + 1));
+        mark(first + (g_shards ? -2 : -1), first + (kChunk + 1));
         static thread_local std::vector<uintptr_t> drawn;
         drawn.clear();
         for (const Cell& c : cells_)
@@ -163,7 +167,7 @@ private:
             if (damage < p.peak) p.d = p.d * (float(damage) / float(p.peak));
             p.peak = damage;
             if (!pushed_) std::fill(std::begin(push_), std::end(push_), V3f{}), pushed_ = true;
-            push_[index(at)] = p.d;
+            push_[index_of(at)] = p.d;
             ++i;
         }
     }
@@ -194,8 +198,8 @@ private:
             const Int3 side = cube_corner(i);
             ++blocks, in = in + side + side + -1;
         }
-        if (!blocks) return {};
-        V3f out = pushed_ ? push_[index(at)] : V3f{};
+        V3f out = pushed_ ? push_[index_of(at)] : V3f{};
+        if (!blocks) return out; // in a hole, where only torn metal is
         if (!most) return out;
         const Int3 p = at + lo_;
         uint32_t h = uint32_t(p.x) * 73856093u ^ uint32_t(p.y) * 19349663u ^ uint32_t(p.z) * 83492791u;

@@ -79,7 +79,7 @@ static void __fastcall gpu_upload(uintptr_t, uintptr_t, uintptr_t sub) {
         for (int c = 0; c < 4; ++c) {
             const double* n = c == 1 ? t[0] : c == 3 ? t[1] : both;
             double dot = 0;
-            for (int k = 0; k < 3; ++k) dot += n[k] * q[c].n[k];
+            for (int k = 0; k < 3; ++k) dot -= n[k] * q[c].n[k]; // clockwise, as the game's blocks are
             g_worst_normal = std::min(g_worst_normal, dot);
         }
         (g_in_overlay ? g_overlay_faces : g_faces).insert({int(std::lround(f[0] * 8)), int(std::lround(f[1] * 8)), int(std::lround(f[2] * 8))});
@@ -132,10 +132,10 @@ static uintptr_t definition(uint32_t type, int length = 1) {
             Body::w(s, v), Body::w(s + 0xc, o), Body::w(s + 0x38, 1);
             for (int i : {0, 4, 8}) Body::w(s + 0x14 + i * 4, 1);
             float* verts = static_cast<float*>(calloc(4, 28)); // all four corners in the middle of the face
-            for (int i = 0; i < 4; ++i) { // real corners, all wound the same way round
+            for (int i = 0; i < 4; ++i) { // real corners, wound clockwise like the game's own
                 float* p = verts + i * 7;
-                const int a = o / 2, b1 = (a + 1) % 3, b2 = (a + 2) % 3, flip = o % 2;
-                p[a] = p[4 + a] = flip ? -1.0f : 1.0f, p[a] *= 0.125f;
+                const int a = o / 2, b1 = (a + 1) % 3, b2 = (a + 2) % 3, flip = 1 - o % 2;
+                p[a] = p[4 + a] = flip ? 1.0f : -1.0f, p[a] *= 0.125f;
                 p[flip ? b2 : b1] = (i == 1 || i == 2) ? 0.125f : -0.125f, p[flip ? b1 : b2] = i >= 2 ? 0.125f : -0.125f;
                 p[0] += v * 0.25f;
             }
@@ -308,6 +308,163 @@ static void test_dents() {
     printf("fully dented hull chunk, both meshes: %.2f ms\n", double(t1.QuadPart - t0.QuadPart) * 50 / double(f.QuadPart));
 }
 
+// Torn metal in a hole across four chunks, seen as what the mod adds to the clean hole.
+static void test_torn_metal() {
+    g_limit = 25, g_dent = 0;
+    Body b;
+    for (int x = -12; x < 12; ++x)
+        for (int y = -12; y < 12; ++y) b.part({x, y, 0}, block, v);
+    for (auto& p : b.parts) { // every side its own paint
+        uint32_t* colours = static_cast<uint32_t*>(calloc(6, 4));
+        for (uint32_t i = 0; i < 6; ++i) colours[i] = 0xff000000 | (i + 1) * 40;
+        Body::w(p.second + 0x70, colours), Body::w(p.second + 0x78, 6u);
+    }
+    using Corner = std::array<uint8_t, sizeof(Vert)>;
+    const auto shape = [&](bool shards, uintptr_t flag = 0) {
+        g_shards = shards, draw(b, flag);
+        std::multiset<Corner> out;
+        for (const Vert& q : g_verts) { Corner c; std::memcpy(c.data(), &q, sizeof q), out.insert(c); }
+        return out;
+    };
+    const auto whole = shape(false);
+    check("torn metal: an undamaged hull has none", shape(true) == whole, 1);
+    std::set<Int3> torn;
+    for (int x = -4; x < 4; ++x)
+        for (int y = -4; y < 4; ++y)
+            if (x * x + y * y < 14) torn.insert({x, y, 0}), b.damage({x, y, 0}, 25);
+    const auto hole = shape(false), filled = shape(true);
+    std::vector<Vert> added;
+    for (const Corner& c : filled)
+        if (!hole.count(c)) added.emplace_back(), std::memcpy(&added.back(), c.data(), sizeof(Vert));
+    check("  the hull around it is drawn as with a clean hole", filled.size() - added.size(), hole.size());
+    printf("    %zu corners for %zu blocks\n", added.size(), torn.size());
+    check("  not too many", added.size() < torn.size() * 60, 1);
+    check("  same every time", shape(true) == filled, 1);
+    check("  the workbench doesn't show it", shape(true, 1) == shape(false, 1), 1);
+    std::set<Int3> reached;
+    int outside = 0, not_unit = 0, wrong_paint = 0;
+    for (const Vert& q : added) {
+        Int3 at;
+        voxel_of({q.p[0], q.p[1], q.p[2]}, at), reached.insert(at);
+        outside += std::fabs(q.p[2]) > 0.25f || std::hypot(q.p[0] + 0.125f, q.p[1] + 0.125f) > 1.4f;
+        not_unit += std::fabs(q.n[0] * q.n[0] + q.n[1] * q.n[1] + q.n[2] * q.n[2] - 1) > 0.001f;
+        const float up = std::fabs(q.n[2]) > 0.75f ? q.n[2] : 0; // front: +z = surface 4 = 200, back: 240
+        if (up != 0) wrong_paint += [&](float paint) { for (float light : {0.9f, 0.75f, 0.6f, 0.5f, 0.35f, 0.9f * 0.35f}) if (q.colour == (0xff000000 | uint32_t(paint * light))) return 0; return 1; }(up > 0 ? 200.0f : 240.0f);
+    }
+    for (auto& p : b.parts) Body::w(p.second + 0x78, 0u); // unpainted is white, so the light can be read back
+    std::map<Int3, int> joints; // where strips go on in the next block: half light
+    shape(true);
+    printf("    worst normal %.3f\n", g_worst_normal);
+    for (const Vert& q : g_verts)
+        if (q.colour == 0xff7f7f7f) ++joints[{int(std::lround(q.p[0] * 1e4)), int(std::lround(q.p[1] * 1e4)), int(std::lround(q.p[2] * 1e4))}];
+    int empty = 0, loose = 0;
+    for (const Int3& t : torn) empty += !reached.count(t);
+    for (const auto& [at, n] : joints) loose += n % 4 != 0; // two sides each, from both blocks
+    check("  destroyed blocks without any", empty, 0);
+    check("  corners far from the hole", outside, 0);
+    check("  normals that aren't one long", not_unit, 0);
+    check("  sides in the wrong paint", wrong_paint, 0);
+    check("  strips between two blocks", !joints.empty(), 1);
+    check("  that don't meet at the next block", loose, 0);
+    printf("    %zu ends between two blocks\n", joints.size() / 2);
+    g_dent = 1, shape(true);
+    check("  dented too: normals still fit", g_worst_normal > 0.9, 1);
+    printf("    worst normal %.3f\n", g_worst_normal);
+    g_dent = 0;
+    for (const Int3& t : torn) b.damage(t, 0);
+    check("  welded: the hull as before", shape(true) == shape(false) && g_verts.size() == whole.size(), 1);
+    LARGE_INTEGER t0, t1, f;
+    QueryPerformanceFrequency(&f);
+    for (auto& p : b.parts) Body::w(p.second + 8, 25u);
+    for (const bool shards : {false, true}) {
+        g_shards = shards, QueryPerformanceCounter(&t0);
+        for (int i = 0; i < 20; ++i) set_built({b.at(), {0, 0, 0}}, 1), refresh(b.at(), 1, {0, 0, 0});
+        QueryPerformanceCounter(&t1);
+        printf("144 destroyed blocks in a chunk, %s: %.2f ms\n", shards ? "torn metal" : "clean hole", double(t1.QuadPart - t0.QuadPart) * 50 / double(f.QuadPart));
+    }
+    { // a strip that holds on to the block before its chunk, x = -1, moves when the block before that one is hit
+        Body p;
+        for (int x = -4; x < 5; ++x)
+            for (int y = 3; y < 8; ++y) p.part({x, y, 5}, block, v);
+        g_shards = true, g_dent = 1, p.damage({0, 5, 5}, 25), draw(p);
+        const auto was = g_verts;
+        p.damage({-2, 5, 5}, 20);
+        check("  a hit two blocks before the chunk: made again", refresh(p.at(), 1, {0, 0, 0}), 1);
+        draw(p), g_dent = 0;
+        check("  and looks different", was.size() != g_verts.size() || std::memcmp(was.data(), g_verts.data(), was.size() * sizeof(Vert)), 1);
+    }
+    { // a dent that gunfire makes a hole in: the torn metal is where the dent is
+        Body p;
+        for (int x = 1; x < 14; ++x)
+            for (int y = 1; y < 14; ++y) p.part({x, y, 5}, block, v), p.damage({x, y, 5}, x > 4 && x < 10 && y > 4 && y < 10 ? 25 : 10);
+        for (int i = 0; i < 15 * 15 * 2; ++i) g_bends[p.at()].push[{i % 15, i / 15 % 15, 5 + i / 225}] = {{0, 0, -0.8f}, 25};
+        for (auto& c : g_bends[p.at()].push) c.second.peak = 10;
+        g_shards = true, draw(p);
+        float top = -100;
+        for (const Vert& q : g_verts) top = std::max(top, q.p[2]);
+        check("  a hole in a dent: nothing stays where the hull was", top < 1.25f - 0.8f + 0.2f, 1);
+        g_bends.clear();
+    }
+    // a solid block of armour: only what you can see gets some
+    Body thick;
+    for (int i = 0; i < 1000; ++i) thick.part({1 + i % 10, 1 + i / 10 % 10, 1 + i / 100}, block, v), thick.damage({1 + i % 10, 1 + i / 10 % 10, 1 + i / 100}, 25);
+    draw(thick);
+    int inside = 0;
+    for (const Vert& q : g_verts) inside += q.p[0] > 0.5f && q.p[0] < 2.25f && q.p[1] > 0.5f && q.p[1] < 2.25f && q.p[2] > 0.5f && q.p[2] < 2.25f;
+    check("  a thick destroyed block: some outside", !g_verts.empty(), 1);
+    check("  and none deep inside", inside, 0);
+    // a pipe enclosed in a block tears like one, a bare pipe is just gone
+    for (const bool enclosed : {true, false}) {
+        const uintptr_t pipe = definition(6);
+        if (!enclosed) each_item(Definition{pipe}.surfaces(), [](uintptr_t s, uint32_t) { Body::w(s + 0x38, 2); });
+        Body p;
+        for (int x = 0; x < 3; ++x) p.part({x, 0, 0}, x == 1 ? pipe : block, v);
+        p.damage({1, 0, 0}, 25), g_shards = false, draw(p);
+        const size_t clean = g_verts.size();
+        g_shards = true, draw(p);
+        check(enclosed ? "  a destroyed pipe in a block: torn metal" : "  a bare one: none", g_verts.size() > clean, enclosed);
+    }
+    // a window leaves teeth in its frame, nothing in the middle
+    static const char name[] = "Window 1x1";
+    const uintptr_t window = definition(9);
+    Body::w(window + 0x298, name);
+    Body w;
+    for (int x = 0; x < 7; ++x)
+        for (int y = 0; y < 7; ++y) w.part({x, y, 5}, x > 0 && x < 6 && y > 0 && y < 6 ? window : block, v);
+    g_shards = false, draw(w);
+    for (int x = 1; x < 6; ++x)
+        for (int y = 1; y < 6; ++y) w.damage({x, y, 5}, 25);
+    draw(w);
+    const size_t frame = g_verts.size();
+    g_shards = true, draw(w);
+    int middle = 0;
+    for (const Vert& q : g_verts) middle += std::fabs(q.p[0] - 0.75f) < 0.35f && std::fabs(q.p[1] - 0.75f) < 0.35f;
+    check("  a destroyed window: teeth in the frame", g_verts.size() > frame, 1);
+    check("  and an open middle", middle, 0);
+    g_shards = false;
+}
+
+// More faces than one mesh can have.
+static void test_full_meshes() {
+    std::vector<Vertex> faces(200000);
+    for (size_t i = 0; i < faces.size(); ++i) faces[i].at = {float(i), 0, 0};
+    for (const uint32_t before : {0u, 40u, 0xfff8u}) {
+        uintptr_t built[8] = {};
+        const uintptr_t out = reinterpret_cast<uintptr_t>(built);
+        if (before) add_faces(out, std::vector<Vertex>(before));
+        add_faces(out, faces);
+        size_t next = 0, wrong = 0, most = 0, corners = 0;
+        each_mesh(out, [&](const Ring& list, const Ring& indices) {
+            if (!list.count) return;
+            corners += list.count, most = std::max<size_t>(most, list.count), wrong += list.count % 4 || indices.count != list.count / 4 * 6;
+            for (uint32_t i = 0; i < indices.count; ++i) wrong += rd<uint16_t>(indices.data + i * 2) != i / 6 * 4 + std::array<uint32_t, 6>{0, 1, 2, 0, 2, 3}[i % 6];
+            for (uint32_t i = 0; i < list.count; ++i)
+                if (corners - list.count + i >= before) wrong += rd<Vertex>(list.data + i * sizeof(Vertex)).at.x != float(next++);
+        });
+        check("200000 corners more: all there, in meshes the indices can reach", next == faces.size() && !wrong && most < 0xffff, 1);
+    }
+}
+
 // Random damage on a hull with long parts, windows and machines across chunk borders: a chunk that isn't made again
 // because its sig is the same must really look the same.
 static void test_random_damage() {
@@ -317,7 +474,7 @@ static void test_random_damage() {
     uint32_t seed = 99;
     const auto roll = [&](uint32_t n) { return (seed = seed * 1103515245 + 12345) >> 16 & 0x7fff, (seed >> 16 & 0x7fff) % n; };
     for (const float dent : {1.0f, 0.0f}) {
-        g_limit = 20, g_dent = dent;
+        g_limit = 20, g_dent = dent, g_shards = true;
         Body b;
         for (int y = -10; y < 10; ++y)
             for (int z = -2; z < 2; ++z)
@@ -364,7 +521,7 @@ static void test_random_damage() {
         check("  changed but not made again", stale, 0);
         check("  scorch marks that no longer fit", stale_overlay, 0);
     }
-    g_limit = 5, g_dent = 1;
+    g_limit = 5, g_dent = 1, g_shards = false;
     Body b;
     for (int x = -16; x < 20; ++x)
         for (int y = -16; y < 20; ++y) b.part({x, y, 0}, block, v);
@@ -933,7 +1090,7 @@ int main(int argc, char** argv) {
 
     g_query = reinterpret_cast<QueryFn>(g_base + kQuery), g_covered = reinterpret_cast<CoveredFn>(g_base + kCovered);
     g_build = reinterpret_cast<BuildFn>(g_base + kBuild), g_overlay = reinterpret_cast<OverlayFn>(g_base + kOverlay), g_overlay_build = reinterpret_cast<OverlayBuildFn>(g_base + kOverlayBuild);
-    g_limit = 50, g_dent = 0; // the first tests count faces
+    g_limit = 50, g_dent = 0, g_shards = false; // the first tests count faces
     replace(0x9bd998, &m_new), replace(0x9bd58c, &m_delete), replace(0xa679e4, &m_alloc), replace(kFree, &m_free);
     replace(0x4d6650, &gpu_entry), replace(0x4d6500, &gpu_entry), replace(0x4d6590, &gpu_nothing), replace(0x4d6760, &gpu_nothing), replace(0x4d61f0, &gpu_upload);
     redirect(0x5094ec, kQuery, &h_query), redirect(0x50818b, kQuery, &h_query);
@@ -948,6 +1105,7 @@ int main(int argc, char** argv) {
     v = reinterpret_cast<uintptr_t>(vt), block = definition(0), machine = definition(16), long_block = definition(0, 2);
 
     test_destroyed_blocks(), test_machines_and_long_parts(), test_plate_across_chunks(), test_solid_cube(), test_dents();
+    test_torn_metal(), test_full_meshes();
     test_random_damage(), test_collisions(), test_saving();
     printf(g_bad ? "%d WRONG\n" : "all good\n", g_bad);
     return g_bad != 0;

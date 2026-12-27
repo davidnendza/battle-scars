@@ -7,6 +7,7 @@
 #include <compare>
 #include <cstdint>
 #include <cstring>
+#include <vector>
 
 namespace holes {
 // Functions, as RVAs in stormworks64.exe. tools/make_checks.py --verify looks each of them up.
@@ -22,6 +23,9 @@ constexpr uintptr_t kStep = 0x8c36d0;         // one tick's events, on the host 
 constexpr uintptr_t kWorldStart = 0x64d850;
 constexpr uintptr_t kSave = 0x6577b0;
 constexpr uintptr_t kFree = 0xa679c8;
+constexpr uintptr_t kNewMesh = 0x921150;      // one more mesh in a builder's list
+constexpr uintptr_t kGrowCorners = 0x94ce60;  // room for this many in a mesh's list of corners
+constexpr uintptr_t kGrowIndices = 0x9509a0;
 
 inline uintptr_t g_base = 0; // where the exe is loaded
 
@@ -93,6 +97,13 @@ struct Definition {
     uint32_t type() const { return rd<uint32_t>(at + 0x2ac); }
     uint32_t voxels() const { return at ? rd<uint32_t>(at + 0xa8 + 0x10) : 0; } // how many
     const char* name() const { return rd<const char*>(at + 0x298); }
+    bool is_window() const { return type() == 9 && name() && std::strncmp(name(), "Window", 6) == 0; }
+    Ring surfaces() const { return rd<Ring>(at + 0x48); } // each with its shape at +0x38, 0 = not drawn, 1 = the whole side of a voxel
+    bool has_full_side() const {
+        bool found = false;
+        each_item(surfaces(), [&](uintptr_t surface, uint32_t) { found |= rd<uint32_t>(surface + 0x38) == 1; });
+        return found;
+    }
 };
 // One part of a vehicle.
 struct Part {
@@ -101,6 +112,22 @@ struct Part {
     Int3 voxel() const { return rd<Int3>(at + 0x18); }        // its first one: the same in every save
     Definition definition() const { return {rd<uintptr_t>(at + 0x58)}; }
     explicit operator bool() const { return at != 0; }
+    // The paint of the side that faces this way along an axis of the body; without one, of its first side. A part has a colour for each
+    // surface of its definition (0x50b1a6), which it turns with its own nine whole numbers at +0x30.
+    uint32_t paint(const Int3& way) const {
+        const uint32_t* colours = rd<const uint32_t*>(at + 0x70);
+        const uint32_t count = rd<uint32_t>(at + 0x78);
+        if (!colours || !count) return 0xffffffff;
+        const auto turn = rd<std::array<int, 9>>(at + 0x30);
+        uint32_t found = 0;
+        each_item(definition().surfaces(), [&](uintptr_t surface, uint32_t i) {
+            const uint32_t faces = rd<uint32_t>(surface + 0xc); // +x -x +y -y +z -z
+            if (found || i >= count || faces > 5) return;
+            const int axis = int(faces / 2) * 3, side = faces % 2 ? -1 : 1;
+            if (Int3{turn[axis] * side, turn[axis + 1] * side, turn[axis + 2] * side} == way) found = i + 1;
+        });
+        return colours[found ? found - 1 : 0];
+    }
 };
 inline Part part_of_cell(uintptr_t cell) { return {rd<uintptr_t>(cell)}; }
 
@@ -178,6 +205,28 @@ template <class F> void each_mesh(uintptr_t built, F f) {
     for (uint32_t i = 0; meshes.cap && i < meshes.count; ++i) {
         const uintptr_t mesh = meshes.data + uintptr_t((meshes.head + i) % meshes.cap) * 0x90;
         for (int k = 0; k < 3; ++k) f(rd<Ring>(mesh + k * sizeof(Ring)), rd<Ring>(mesh + 0x48 + k * sizeof(Ring)));
+    }
+}
+// Adds faces of four corners to the last mesh of what a builder made, and to new ones when that is full: an index has 16 bits.
+inline void add_faces(uintptr_t built, const std::vector<Vertex>& corners) {
+    constexpr uint32_t most = 0xfffc;
+    const Ring meshes = rd<Ring>(built + 0x10);
+    uintptr_t mesh = meshes.cap && meshes.count ? meshes.data + uintptr_t((meshes.head + meshes.count - 1) % meshes.cap) * 0x90 : 0;
+    for (size_t done = 0; done < corners.size();) {
+        Ring list = mesh ? rd<Ring>(mesh) : Ring{}, indices = mesh ? rd<Ring>(mesh + 0x48) : Ring{};
+        if (!mesh || list.head || indices.head || list.count + 4 > most) {
+            mesh = game<uintptr_t(uintptr_t)>(kNewMesh)(built + 0x10);
+            list = rd<Ring>(mesh), indices = rd<Ring>(mesh + 0x48);
+        }
+        const uint32_t n = uint32_t(std::min<size_t>(corners.size() - done, (most - list.count) / 4 * 4)), more = n / 4 * 6;
+        if (list.count + n > list.cap) game<void(uintptr_t, uint32_t)>(kGrowCorners)(mesh, std::max(list.count + n, list.cap * 2));
+        if (indices.count + more > indices.cap) game<void(uintptr_t, uint32_t)>(kGrowIndices)(mesh + 0x48, std::max(indices.count + more, indices.cap * 2));
+        std::memcpy(rd<Vertex*>(mesh) + list.count, &corners[done], n * sizeof(Vertex));
+        uint16_t* id = rd<uint16_t*>(mesh + 0x48) + indices.count;
+        for (uint32_t face = list.count; face < list.count + n; face += 4)
+            for (const int corner : {0, 1, 2, 0, 2, 3}) *id++ = uint16_t(face + corner);
+        reinterpret_cast<Ring*>(mesh)->count += n, reinterpret_cast<Ring*>(mesh + 0x48)->count += more;
+        done += n;
     }
 }
 } // namespace holes

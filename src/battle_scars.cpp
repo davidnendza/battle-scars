@@ -1,9 +1,10 @@
-// Battle Scars: damaged blocks of a vehicle dent, and destroyed ones are no longer drawn. Look only.
+// Battle Scars: damaged blocks of a vehicle dent, and destroyed ones leave a hole with torn metal in it. Look only.
 //
 // This file hooks the game (one build only, see engine.h). The rest, each on top of the one before it:
 //   engine.h  the game's memory            holes.h   chunk meshes without destroyed parts    press.h  one body dents another
 //   parts.h   which parts bend, are gone   save.h    bends in a file for each save           ram.h    contacts and gunfire
 //   dents.h   where corners move to        tracks.h  vehicles that come and go
+//   shards.h  torn metal in the holes
 //
 // - kDamage(body, ctx, .., float pos[3], float strength, float radius, ..) adds a hit's damage. Welding (0x505420), parts that report a
 //   change (0x505bd0) and a loaded or reset vehicle (0x507ec0) make the overlay of the chunks they touch again (kOverlay).
@@ -211,6 +212,7 @@ int setting(const wchar_t* name, int otherwise) {
 }
 void load_settings() {
     if (const int damage = setting(L"damage", 0); damage > 0) g_limit = uint32_t(std::min(damage, 50));
+    g_shards = swml2::boolean(L"scars", L"shards", true);
     g_dent = float(std::clamp(setting(L"dent", 100), 0, 100)) / 100;
     g_ram = float(std::clamp(setting(L"ram", 100), 0, 200)) / 100;
 }
@@ -230,7 +232,8 @@ bool setup() {
         }
     load_settings();
     g_ready = true;
-    swlog("ready: blocks dent up to %.0f %% and disappear at %u damage; collisions press in up to %.2f m", g_dent * 100, g_limit, g_ram);
+    swlog("ready: blocks dent up to %.0f %% and are destroyed at %u damage, %s; collisions press in up to %.2f m", g_dent * 100, g_limit,
+          g_shards ? "which leaves torn metal" : "which leaves a hole", g_ram);
     return true;
 }
 ModSetup registration{setup};
